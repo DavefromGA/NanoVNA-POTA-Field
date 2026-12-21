@@ -12,7 +12,15 @@ typedef struct {
              on_accent, good, warn, trace_color, band_fill, two_line;
 } dt_theme_t;
 
-#define DT_THEME_COUNT 5
+#define DT_THEME_COUNT 6
+#define DT_THEME_CONSOLE 5
+#define DT_SH_MAX 10
+// Field build: Console is theme 0 (the default); the others follow in their usual order
+#ifdef DT_FIELD
+#define DT_THEME_AT(i) (&dt_themes[((i) + DT_THEME_CONSOLE) % DT_THEME_COUNT])
+#else
+#define DT_THEME_AT(i) (&dt_themes[(i) % DT_THEME_COUNT])
+#endif   // rounded bridge-console look: pill keys, rounded caps
 extern const dt_theme_t dt_themes[DT_THEME_COUNT];
 
 enum {
@@ -97,6 +105,9 @@ typedef struct {
   // charts (also use f0, f1, band_lo, band_hi; marker values in swr, r, x)
   uint8_t chart, chart_n, mk;  // chart type, samples, marker sample
   uint32_t mk_f;               // marker frequency
+  // HF Sweep (field build): every HF band shaded, resonance nearest the marker
+  uint8_t hf, n_sh;
+  void (*sh_get)(int i, uint32_t *lo, uint32_t *hi, const char **name);   // band i's edges and name (RAM is tight on the H4)
   float ca[DT_CHART_MAX];      // SWR / gamma real / R
   float cb[DT_CHART_MAX];      // -    / gamma imag / X
   // cable check

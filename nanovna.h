@@ -114,6 +114,15 @@
 #endif
 // Experimental Lite build (make TARGET=F072 SMITH=1): SD card support, which Lite's screens never
 // use, is left out, and the flash it frees holds a Smith chart screen.
+// Field build on the 2.8" H: no SD card either. The H has no card fitted, and at every start the
+// card check read the shared SPI line with nothing driving it: noise that looked like a card kept
+// it in its retry loop for seconds to minutes (a black screen until USB was plugged in). Lite's
+// screens never use the card, as the SMITH build below already shows.
+#if defined(__DT_LITE__) && defined(DT_FIELD)
+#undef __USE_SD_CARD__
+#undef DT_LITE_VERSION
+#define DT_LITE_VERSION "POTA Field 1.0"   // based on DipStick Lite 0.16
+#endif
 #if defined(__DT_LITE__) && defined(DT_LITE_SMITH)
 #undef __USE_SD_CARD__
 #undef DT_LITE_VERSION
@@ -1458,6 +1467,21 @@ typedef struct {
 #define _BMP32(d)  (((d)>>24)&0xFF), (((d)>>16)&0xFF), (((d)>>8)&0xFF), ((d)&0xFF)
 
 void lcd_init(void);
+#if defined(DT_FIELD) && defined(__DT_LITE__)
+bool lcd_panel_ok(void);                 // the panel says it is awake with its display on
+void lcd_restart(void);                  // start the panel again, same rotation
+// Start-up log (field build, H): how far each start got, kept through a reset while powered
+#define DT_BOOT_DONE 100
+extern uint32_t dt_boot_rec[3];          // [0] magic | step of this start, [1] starts that stopped, [2] ms the last start took
+extern uint32_t dt_boot_prev, dt_boot_rcc;   // the step the start before this one reached (0: none recorded), reset cause
+extern uint16_t dt_boot_ms[12];          // when each step of this start finished, ms (11: first screen)
+extern uint16_t i2c_timeouts;            // I2C waits that ran out of time since the start
+extern uint8_t i2c_freed_at_start;       // a chip was holding SDA low when the I2C bus was started
+void dt_boot_mark(uint32_t step);
+#define DT_BOOT(step) dt_boot_mark(step)
+#else
+#define DT_BOOT(step) ((void)0)
+#endif
 void lcd_bulk(int x, int y, int w, int h);
 void lcd_fill(int x, int y, int w, int h);
 

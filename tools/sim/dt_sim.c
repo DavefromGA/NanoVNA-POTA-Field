@@ -111,7 +111,11 @@ static struct { uint8_t _reserved; float _cal_data[5][SWEEP_POINTS_MAX][2]; } cu
 static int import_calls;
 static int dt_import_old_cal(void) { import_calls++; return 0; }
 
-static struct { uint8_t _reserved[4]; uint8_t _brightness; uint8_t _band_mode; } config = {{0}, 70, 0};
+static struct { uint8_t _reserved[4]; uint8_t _brightness; uint8_t _band_mode; uint16_t _bandwidth; } config = {{0}, 70, 0, 7};
+#define BANDWIDTH_4000 (2 - 1)
+#define BANDWIDTH_1000 (8 - 1)
+static int bw_sets;
+static void set_bandwidth(uint16_t bw) { config._bandwidth = bw; bw_sets++; }
 static int band_mode_set = -1;
 static void si5351_set_band_mode(uint16_t t) { band_mode_set = t; }
 static properties_t slots[SAVEAREA_MAX]; static bool slot_used[SAVEAREA_MAX];
@@ -360,7 +364,7 @@ static void sim_flash_write(const void *buf) { memcpy(fake_flash, buf, DT_RESULT
 // Test driver
 //------------------------------------------------------------------------------
 static int fails, shot_n;
-static const char *view_name[] = {"MENU", "CHECK", "MULTI", "GROUPS", "BANDS", "CAL_SETUP", "CAL_STEP", "CAL_DONE", "SETTINGS", "ABOUT", "SAVED", "TUNE", "KEYPAD", "CHART", "CABLE", "HELP", "CABLE_TBL", "COAXT", "ADV"};
+static const char *view_name[] = {"MENU", "CHECK", "MULTI", "GROUPS", "BANDS", "CAL_SETUP", "CAL_STEP", "CAL_DONE", "SETTINGS", "ABOUT", "SAVED", "TUNE", "KEYPAD", "CHART", "CABLE", "HELP", "CABLE_TBL", "COAXT", "ADV", "MANUAL", "RANGES"};
 
 // Every soft-key label must be drawable in the key font (dt_screens.c soft_keys: dt_font_bodyb).
 // The fonts are subsets (tools/dtfont.py), and a character outside the subset has an empty glyph,
@@ -764,8 +768,164 @@ static int dt_sim_fv2(void) {
 }
 #endif
 
+
+#ifdef DT_FIELD
+//------------------------------------------------------------------------------
+// Field build (DT_FIELD): HF Sweep, Antenna Check, Cable Check, one calibration
+//------------------------------------------------------------------------------
+static void field_render_ok(const char *name) {
+  dt_render(); shot(name);
+  char b[64]; snprintf(b, sizeof b, "%s: fits the display list", name);
+  expect(b, !dt_gfx_overflow());
+}
+static int dt_sim_field(void) {
+  printf("F1. Main menu: the field tools\n");
+  dt_ui_start(); loop_once();
+  dt_go(V_MENU, 0); dt_build_model();
+  expect("seven entries", M.n_items == 7);
+  expect("in order, Ranged Sweep third", !strcmp(M.items[0].label, "Antenna Check") && !strcmp(M.items[1].label, "HF Sweep") &&
+         !strcmp(M.items[2].label, "Ranged Sweep") && !strcmp(M.items[3].label, "Cable Check") && !strcmp(M.items[4].label, "Calibrate") &&
+         !strcmp(M.items[5].label, "Instructions") && !strcmp(M.items[6].label, "Settings"));
+  expect("Console is the default theme", !strcmp(DT_THEME_AT(M.theme)->name, "CONSOLE"));
+  field_render_ok("f_menu");
+
+  printf("F2. Calibrate: one range, 1 to 35 MHz\n");
+  dt_go(V_MENU, M_CAL); dt_select(); expect_view(V_CAL_SETUP, 0);
+  dt_build_model(); expect("two memories: HF and VHF", M.n_items == 2);
+  field_render_ok("f_cal_setup");
+  dt_select(); expect("sweep set to 1-35 MHz", frequency0 == 1000000 && frequency1 == 35000000);
+  expect("calibration measures at 1 kHz bandwidth (clean)", config._bandwidth == BANDWIDTH_1000);
+  attached = PART_OPEN; push(); attached = PART_SHORT; push(); attached = PART_LOAD; push();
+  expect_view(V_CAL_DONE, -1);
+  expect("saved to slot 0 with 1-35 MHz", slot_used[0] && slots[0]._cal_frequency0 == 1000000 && slots[0]._cal_frequency1 == 35000000);
+  attached = PART_ANTENNA;
+
+  printf("F3. HF Sweep on a four-band end-fed\n");
+  res[0].fr = 7.15e6;  res[0].rr = 55;  res[0].q = 9;
+  res[1].fr = 14.32e6; res[1].rr = 70;  res[1].q = 14;
+  res[2].fr = 21.20e6; res[2].rr = 85;  res[2].q = 18;
+  res[3].fr = 28.70e6; res[3].rr = 100; res[3].q = 22;
+  n_res = 4;
+  dt_go(V_MENU, M_SWEEP); dt_select(); loop_once(); loop_once();
+  expect_view(V_CHART, -1);
+  expect("HF Sweep stops at 30 MHz", frequency0 == 1000000 && frequency1 == 30000000);
+  expect("sweeps at 4 kHz bandwidth (fast)", config._bandwidth == BANDWIDTH_4000);
+  dt_build_model();
+  expect("all ten HF bands shaded", M.n_sh == 10);
+  expect("calibrated", M.cal == 1);
+  printf("   marker %.3f MHz SWR %.2f  R %.1f X %.1f\n", M.mk_f / 1e6, M.swr, M.r, M.x);
+  expect("marker starts on a dip", M.swr < 2.0f);
+  field_render_ok("f_hf_sweep");
+  int mk0 = U.mk; push(); dt_build_model();
+  expect("jog push: next dip", U.mk != mk0 && M.swr < 3.0f);
+  printf("   next dip %.3f MHz SWR %.2f  X %.1f\n", M.mk_f / 1e6, M.swr, M.x);
+  field_render_ok("f_hf_sweep_dip2");
+  for (int i = 0; i < 6; i++) jog(-1);
+  dt_build_model(); printf("   moved left: %.3f MHz X %.1f\n", M.mk_f / 1e6, M.x);
+  field_render_ok("f_hf_sweep_moved");
+  { int seen = 0, start = U.mk; for (int i = 0; i < 8; i++) { keyl("DIP"); if (U.mk == start) break; seen++; }
+    expect("DIP goes round all the dips", seen >= 3); }
+
+  printf("F4. CHECK: Antenna Check on the band under the marker\n");
+  dt_go(V_CHART, 0); loop_once(); push(); keyl("CHECK"); loop_once(); loop_once();
+  expect_view(V_CHECK, -1); dt_build_model();
+  printf("   opened %s\n", dt_bands[dt_band].name);
+  expect("keys: MENU, SWEEP, BAND", M.keys[0] && !strcmp(M.keys[1], "SWEEP") && !strcmp(M.keys[2], "BAND") && !M.keys[3]);
+  field_render_ok("f_check");
+  dt_select_band(9); dt_go(V_CHECK, 0); loop_once();
+  keyl("BAND"); expect("BAND after 10m goes round to 160m", dt_band == 0);
+  keyl("BAND"); expect("then 80m", dt_band == 1);
+  dt_select_band(3); dt_go(V_CHECK, 0); loop_once(); loop_once();
+  field_render_ok("f_check_40m");
+  keyl("SWEEP"); loop_once(); expect_view(V_CHART, -1);
+
+  printf("F5. Cable Check and Settings still there\n");
+  dt_go(V_MENU, M_CABLE); dt_select(); attached = PART_CABLE; cab_end = 1; loop_once(); keyl("MEASURE"); loop_once();
+  field_render_ok("f_cable");
+  attached = PART_ANTENNA;
+  dt_go(V_MENU, M_SETTINGS); dt_select(); dt_build_model();
+  expect("first row is Sweep: FAST", !strcmp(M.items[0].label, "Sweep") && !strcmp(M.items[0].value, "FAST"));
+  field_render_ok("f_settings");
+  dt_go(V_SETTINGS, 0); dt_select(); dt_build_model();
+  expect("push: CLEAN, theme stays Console", !strcmp(M.items[0].value, "CLEAN") && !strcmp(DT_THEME_AT(M.theme)->name, "CONSOLE"));
+  field_render_ok("f_settings_clean");
+  dt_hf_open(); loop_once(); expect("CLEAN sweeps at 1 kHz", config._bandwidth == BANDWIDTH_1000);
+  dt_go(V_SETTINGS, 0); dt_select(); dt_hf_open(); loop_once();
+  expect("FAST again: 4 kHz", config._bandwidth == BANDWIDTH_4000);
+  printf("F7. Ranged Sweep: 15 MHz slices up to 175 MHz, with its own CAL\n");
+  res[0].fr = 7.15e6;  res[0].rr = 55;  res[0].q = 9;
+  res[1].fr = 14.32e6; res[1].rr = 70;  res[1].q = 14;
+  res[2].fr = 50.30e6; res[2].rr = 60;  res[2].q = 30;
+  res[3].fr = 146.0e6; res[3].rr = 55;  res[3].q = 60;
+  n_res = 4; attached = PART_ANTENNA;
+  dt_go(V_MENU, M_RANGE); dt_select(); expect_view(V_RANGES, 0);
+  dt_build_model();
+  expect("twelve slices, 1-15 first, 165-175 last", M.n_items == 12 && dt_rng_lo(0) == 1000000 && dt_rng_hi(0) == 15000000 &&
+         dt_rng_lo(11) == 165000000 && dt_rng_hi(11) == 175000000 && dt_rng_lo(3) == 45000000 && dt_rng_hi(9) == 150000000);
+  expect("6m and 2m marked", !strcmp(M.items[3].value, "6m") && !strcmp(M.items[9].value, "2m"));
+  field_render_ok("f_ranges");
+  dt_go(V_RANGES, 0); dt_select(); loop_once(); loop_once(); dt_build_model();
+  expect("1-15 MHz slice on the HF calibration", frequency0 == 1000000 && frequency1 == 15000000 && M.cal == 1);
+  expect("title", !strcmp(M.title, "SWEEP 1-15"));
+  field_render_ok("f_range_1_15");
+  dt_back(); expect_view(V_RANGES, 0);
+  dt_go(V_RANGES, 3); dt_select(); loop_once(); dt_build_model();
+  expect("45-60 MHz: only the rough built-in STARTER so far", frequency0 == 45000000 && frequency1 == 60000000 && M.cal == 2);
+  expect("keys MENU, DIP, CAL, CHECK", !strcmp(M.keys[2], "CAL") && M.keys[3] && !strcmp(M.keys[3], "CHECK"));
+  field_render_ok("f_range_45_nocal");
+  keyl("CAL"); expect("CAL goes straight into the VHF calibration", U.view == V_CAL_STEP && frequency0 == 30000000 && frequency1 == 175000000);
+  expect("at 1 kHz bandwidth", config._bandwidth == BANDWIDTH_1000);
+  attached = PART_OPEN; push(); attached = PART_SHORT; push(); attached = PART_LOAD; push();
+  expect_view(V_CAL_DONE, -1); dt_build_model();
+  expect("VHF saved to slot 1", slot_used[1] && slots[1]._cal_frequency0 == 30000000 && slots[1]._cal_frequency1 == 175000000);
+  expect("done screen offers BACK TO SWEEP", !strcmp(M.keys[2], "BACK TO SWEEP"));
+  field_render_ok("f_cal_done_vhf");
+  attached = PART_ANTENNA;
+  keyl("BACK TO SWEEP"); loop_once(); loop_once(); dt_build_model();
+  expect("back on 45-60 MHz, calibrated", U.view == V_CHART && frequency0 == 45000000 && M.cal == 1);
+  printf("   marker %.3f MHz SWR %.2f\n", M.mk_f / 1e6, M.swr);
+  expect("marker on the 6m dip", M.mk_f > 49000000 && M.mk_f < 52000000 && M.swr < 1.6f);
+  field_render_ok("f_range_45_6m");
+  keyl("CHECK"); loop_once(); loop_once(); dt_build_model();
+  expect("CHECK opens 6m in Antenna Check", U.view == V_CHECK && !strcmp(dt_bands[dt_band].name, "6m") && M.cal == 1);
+  field_render_ok("f_check_6m");
+  keyl("BAND"); expect("BAND on 6m goes to 2m", !strcmp(dt_bands[dt_band].name, "2m"));
+  loop_once(); loop_once(); field_render_ok("f_check_2m");
+  keyl("SWEEP"); loop_once(); loop_once(); dt_build_model();
+  expect("SWEEP on 2m opens the 135-150 slice", U.view == V_CHART && frequency0 == 135000000 && frequency1 == 150000000);
+  printf("   marker %.3f MHz SWR %.2f\n", M.mk_f / 1e6, M.swr);
+  field_render_ok("f_range_135_2m");
+  dt_go(V_RANGES, 2); dt_select(); loop_once(); dt_build_model();
+  expect("30-45 MHz on the new VHF calibration", M.cal == 1);
+  dt_go(V_RANGES, 5); dt_select(); loop_once(); dt_build_model();
+  expect("75-90 MHz: no ham band, no CHECK key", !M.keys[3] && !strcmp(M.keys[2], "CAL"));
+  field_render_ok("f_range_75");
+  dt_back(); dt_back(); expect_view(V_MENU, M_RANGE);
+  dt_go(V_MENU, M_SWEEP); dt_select(); loop_once(); dt_build_model();
+  expect("HF Sweep still 1-30 after a slice", frequency0 == 1000000 && frequency1 == 30000000 && !strcmp(M.title, "HF SWEEP") && M.n_sh == 10);
+
+  printf("F6. Instructions on the main menu\n");
+  dt_go(V_MENU, M_MANUAL); dt_select(); expect_view(V_MANUAL, 0);
+  dt_build_model(); expect("seven topics", M.n_items == 7);
+  field_render_ok("f_manual");
+  for (int i = 0; i < 7; i++) {
+    dt_go(V_MANUAL, i); dt_select(); expect_view(V_HELP, 0);
+    dt_build_model(); expect("topic has a page", M.note != NULL);
+    char nm[24]; snprintf(nm, sizeof nm, "f_manual_%d", i); field_render_ok(nm);
+    dt_back(); expect_view(V_MANUAL, i);
+  }
+  dt_back(); expect_view(V_MENU, M_MANUAL);
+
+  printf(fails ? "FAILED: %d failure(s)\n" : "ALL PASSED: %d failure(s)\n", fails);
+  return fails != 0;
+}
+#endif
+
 int main(int argc, char **argv) {
-#if defined(DT_FV2)
+#if defined(DT_FIELD)
+  (void)argc; (void)argv;
+  return dt_sim_field();
+#elif defined(DT_FV2)
   return dt_sim_fv2();
 #elif defined(DT_V2)
   return dt_sim_v2();
@@ -1222,7 +1382,7 @@ int main(int argc, char **argv) {
   printf("10. Settings\n");
   dt_go(V_MENU, M_SETTINGS); push(); expect_view(V_SETTINGS, 0); shot("settings");
   int saves = config_saves; push(); expect("theme changed and saved", DT_CFG_THEME == 1 && config_saves > saves);
-  for (int i = 0; i < 4; i++) push();
+  for (int i = 0; i < DT_THEME_COUNT - 1; i++) push();
   expect("theme cycles back", DT_CFG_THEME == 0);
   jog(1); push(); expect("brightness 70 -> 75", config._brightness == 75 && brightness_set == 75);
   push(); push(); expect("brightness 100 -> 25 wraps", config._brightness == 25); push(); push(); push();

@@ -265,6 +265,15 @@ ifeq ($(SMITH),1)
 endif
 #Enable if use RTC and need auto select source LSE or LSI
 UDEFS+= -DVNA_AUTO_SELECT_RTC_SOURCE
+# Field build (HF Sweep, Antenna Check, Cable Check, one calibration, Console theme): make TARGET=F303 DT_FIELD=1
+ifeq ($(DT_FIELD),1)
+ UDEFS+= -DDT_FIELD
+endif
+# POTA Field: your callsign in the gold top bar, e.g. make TARGET=F303 DT_FIELD=1 CALLSIGN=WK4DS
+# (capital letters, digits and / only; up to 8 characters). Left out, the bar is plain.
+ifneq ($(CALLSIGN),)
+ UDEFS+= -DDT_CALLSIGN=\"$(CALLSIGN)\"
+endif
 # DipStick debug build (crash screen + dtlog): make TARGET=F303 DT_DEBUG=1
 ifeq ($(DT_DEBUG),1)
  UDEFS+= -DDT_DEBUG

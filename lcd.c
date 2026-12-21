@@ -491,6 +491,16 @@ static const uint8_t ST7789V_init_seq[] = {               // ST7789V init sequen
 // Read display ID and detect type
 static const uint8_t *get_lcd_init(void) {
   uint32_t id = lcd_send_register(LCD_RDDID, 0, 0) >> 7;
+#ifdef DT_FIELD
+  // Field build: read the panel ID until two reads agree (up to 5), so one bad read at
+  // power-on cannot pick the wrong panel's init sequence (a black screen until restarted)
+  for (int i = 0; i < 4; i++) {
+    chThdSleepMilliseconds(5);
+    uint32_t again = lcd_send_register(LCD_RDDID, 0, 0) >> 7;
+    if (again == id) break;
+    id = again;
+  }
+#endif
   if (id == ST7789V_ID || id == ST7789P3_ID) lcd_type = st7789v;
   return lcd_type == ili9341_type ? ili9341_init_seq : ST7789V_init_seq;
 }
@@ -560,8 +570,53 @@ void lcd_set_rotation(uint8_t r) {
 }
 #endif
 
+#if defined(DT_FIELD) && (defined(LCD_DRIVER_ILI9341) || defined(LCD_DRIVER_ST7789))
+// Field build (2.8" H), with the waits the ILI9341 and ST7789 datasheets ask for. The panel
+// came up black now and then at power-on: it was reset 5 ms after the start, while its supply
+// may still be rising, and given 2 ms after SWRESET and after SLPOUT where it needs 5 to 120.
+static void lcd_start_panel(void) {
+  chThdSleepMilliseconds(50);                // let the panel's supply settle
+  LCD_RESET_ASSERT;
+  chThdSleepMilliseconds(10);
+  LCD_RESET_NEGATE;
+  chThdSleepMilliseconds(120);               // ready for commands, and for SLPOUT, after a reset
+  const uint8_t *p = get_lcd_init();
+  while (*p) {
+    lcd_send_command(p[0], p[1], &p[2]);
+    chThdSleepMilliseconds(p[0] == LCD_SWRESET || p[0] == LCD_SLPOUT ? 120 : 2);
+    p += 2 + p[1];
+  }
+}
+// Read Display Power Mode: D7 booster on, D4 sleep out, D2 display on (an 8-bit read: no dummy bit)
+static uint8_t lcd_power_mode(void) { return lcd_send_register(LCD_RDDPM, 0, 0) >> 24; }
+static uint8_t lcd_pm_mask;                  // bits a working panel shows; 0 if its answers can't be trusted
+// True while the panel says it is awake with its display on (or if it can't tell us)
+bool lcd_panel_ok(void) {
+  if (!lcd_pm_mask) return true;
+  uint8_t pm = lcd_power_mode();
+  return pm == 0xFF || (pm & lcd_pm_mask) == lcd_pm_mask;
+}
+// Start the panel again, in the rotation it was in (the caller redraws the screen)
+void lcd_restart(void) {
+  uint8_t r = lcd_rotation;
+  lcd_init();
+  lcd_set_rotation(r);
+}
+#endif
 void lcd_init(void) {
   spi_init();
+#if defined(DT_FIELD) && (defined(LCD_DRIVER_ILI9341) || defined(LCD_DRIVER_ST7789))
+  // Field build (2.8" H): start the panel, then ask it (Read Display Power Mode) whether it
+  // is awake with its display on, and start it again if not, up to three times
+  for (int t = 0; t < 3; t++) {
+    lcd_start_panel();
+    uint8_t pm = lcd_power_mode();
+    if (pm != 0xFF && (pm & 0x14) == 0x14) {     // sleep out (D4) and display on (D2): it answers, and it is up
+      lcd_pm_mask = (pm & 0x80) ? 0x94 : 0x14;    // and its booster (D7), if it reports one
+      break;
+    }
+  }
+#else
   LCD_RESET_ASSERT;
   chThdSleepMilliseconds(5);
   LCD_RESET_NEGATE;
@@ -572,6 +627,7 @@ void lcd_init(void) {
     p += 2 + p[1];
     chThdSleepMilliseconds(2);
   }
+#endif
   lcd_clear_screen();
 }
 

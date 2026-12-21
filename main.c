@@ -263,11 +263,13 @@ static THD_FUNCTION(Thread1, arg)
  * UI (menu, touch, buttons) and plot initialize
  */
   ui_init();
+  DT_BOOT(9);
   //Initialize graph plotting
   plot_init();
 #ifdef __DT_UI__
   dt_ui_start();
 #endif
+  DT_BOOT(10);
   while (1) {
     bool completed = false;
     uint16_t mask = get_sweep_mask();
@@ -3415,13 +3417,42 @@ THD_FUNCTION(myshellThread, p)
 // Profile stack usage (enable threads command by def ENABLE_THREADS_COMMAND) show:
 // Stack maximum usage = 472 bytes (need test more and run all commands), free stack = 40 bytes
 //
+#if defined(DT_FIELD) && defined(__DT_LITE__)
+// Start-up log in RAM that start-up does not clear (.ram0), so it survives a reset while the
+// unit stays powered: About shows how far the start before this one got, and why it reset
+#define DT_BOOT_MAGIC 0xB0070000u
+__attribute__((section(".ram0"))) uint32_t dt_boot_rec[3];
+uint16_t dt_boot_ms[12];                     // ms since the start when each step finished (11: first screen)
+uint32_t dt_boot_prev, dt_boot_rcc;
+void dt_boot_mark(uint32_t step) {
+  uint32_t ms = step > 1 ? ST2MS(chVTGetSystemTimeX()) : 0;
+  if (ms > 0xFFFF) ms = 0xFFFF;
+  dt_boot_rec[0] = DT_BOOT_MAGIC | step;
+  if (step < 11) dt_boot_ms[step] = ms;
+  if (step == DT_BOOT_DONE) { dt_boot_ms[11] = ms; dt_boot_rec[2] = ms; }
+}
+static void dt_boot_begin(void) {
+  uint32_t r = dt_boot_rec[0];
+  dt_boot_prev = (r & 0xFFFF0000u) == DT_BOOT_MAGIC ? (r & 0xFFFFu) : 0;   // 0: the power was off
+  if (!dt_boot_prev) { dt_boot_rec[1] = 0; dt_boot_rec[2] = 0; }
+  else if (dt_boot_prev != DT_BOOT_DONE) dt_boot_rec[1]++;
+  dt_boot_rcc = RCC->CSR;                    // reset cause flags, then clear them for next time
+  RCC->CSR |= RCC_CSR_RMVF;
+  dt_boot_mark(1);
+}
+#endif
+
 int main(void)
 {
+#if defined(DT_FIELD) && defined(__DT_LITE__)
+  dt_boot_begin();
+#endif
 /*
  * Initialize ChibiOS systems
  */
   halInit();
   chSysInit();
+  DT_BOOT(2);
 
 /*
  * Init used hardware
@@ -3457,6 +3488,7 @@ int main(void)
  * restore config and calibration 0 slot from flash memory, also if need use backup data
  */
   load_settings();
+  DT_BOOT(3);
 
 /*
  * I2C bus
@@ -3467,6 +3499,7 @@ int main(void)
  * Start si5351
  */
   si5351_init();
+  DT_BOOT(4);
 
 /*
  * Set frequency offset
@@ -3478,17 +3511,20 @@ int main(void)
  * Init Shell console connection data
  */
   shell_init_connection();
+  DT_BOOT(5);
 
 /*
  * SPI bus and LCD Initialize
  */
   lcd_init();
+  DT_BOOT(6);
 
 /*
  * tlv320aic Initialize (audio codec)
  */
   tlv320aic3204_init();
   chThdSleepMilliseconds(200); // Wait for aic codec start
+  DT_BOOT(7);
 /*
  * I2S Initialize
  */
@@ -3510,6 +3546,7 @@ int main(void)
 /*
  * Startup sweep thread
  */
+  DT_BOOT(8);
   chThdCreateStatic(waThread1, sizeof(waThread1), NORMALPRIO-1, Thread1, NULL);
 
   while (1) {

@@ -104,7 +104,10 @@ static struct { uint8_t _reserved; float _cal_data[5][SWEEP_POINTS_MAX][2]; } cu
 static int import_calls;
 static int dt_import_old_cal(void) { import_calls++; return 0; }
 
-static struct { uint8_t _reserved[4]; uint8_t _brightness; uint8_t _band_mode; } config = {{0}, 70, 0};
+static struct { uint8_t _reserved[4]; uint8_t _brightness; uint8_t _band_mode; uint16_t _bandwidth; } config = {{0}, 70, 0, 7};
+#define BANDWIDTH_4000 (2 - 1)
+#define BANDWIDTH_1000 (8 - 1)
+static void set_bandwidth(uint16_t bw) { config._bandwidth = bw; }
 static int band_mode_set = -1;
 static void si5351_set_band_mode(uint16_t t) { band_mode_set = t; }
 static properties_t slots[SAVEAREA_MAX]; static bool slot_used[SAVEAREA_MAX];
@@ -383,6 +386,24 @@ static long l_decoded;            // pixels l_text decoded (see L_COUNT in dtl_u
 #define L_COUNT(n) (l_decoded += (n))
 static const char *sim_keys[4];   // the soft key labels as last drawn (see L_KEYS_HOOK in dtl_ui.c)
 #define L_KEYS_HOOK(k) memcpy(sim_keys, (k), sizeof sim_keys)
+#ifdef DT_FIELD
+// Field build: the start-up log (main.c) and the panel check (lcd.c), as the simulator sees them
+#define DT_BOOT_DONE 100
+static uint32_t dt_boot_rec[3], dt_boot_prev, dt_boot_rcc;
+static uint16_t dt_boot_ms[12], i2c_timeouts;
+static uint8_t i2c_freed_at_start;
+static void dt_boot_mark(uint32_t step) { dt_boot_rec[0] = 0xB0070000u | step; }
+#define DT_BOOT(step) dt_boot_mark(step)
+#define RCC_CSR_LPWRRSTF 0x80000000u
+#define RCC_CSR_WWDGRSTF 0x40000000u
+#define RCC_CSR_IWDGRSTF 0x20000000u
+#define RCC_CSR_SFTRSTF  0x10000000u
+#define RCC_CSR_PORRSTF  0x08000000u
+#define RCC_CSR_PINRSTF  0x04000000u
+static int sim_panel_asleep, sim_panel_restarts;
+static bool lcd_panel_ok(void) { return !sim_panel_asleep; }
+static void lcd_restart(void) { sim_panel_restarts++; sim_panel_asleep = 0; }
+#endif
 #include "../../vna_modules/dtl_ui.c"
 #undef main
 
@@ -406,7 +427,12 @@ static void tap(int x, int y) { q_touch_x = y; q_touch_y = LCD_HEIGHT - 1 - x; /
 // Press the soft key with this label (by name, so a test still presses the same key when the layout changes)
 static void keyl(const char *label) {
   if (L.dirty || L.live) l_render();               // as the unit would have drawn it by now
+#ifdef DT_FIELD
+  for (int i = 0; i < 4; i++) if (sim_keys[i] && !strcmp(sim_keys[i], label))
+    for (int p = 0; p < l_kn; p++) if (l_kpos[p] == i) { tap((l_kx[p] + l_kx[p + 1]) / 2, 300); return; }
+#else
   for (int i = 0; i < 4; i++) if (sim_keys[i] && !strcmp(sim_keys[i], label)) { tap(((i + 3) & 3) * 60 + 30, 300); return; }   // the way out is drawn at the right
+#endif
   printf("  FAIL no key \"%s\" on view %d\n", label, L.view); fails++;
 }
 #define SX(e) ((e) - LM_GEN)   // a Settings entry's row in the Settings list
@@ -452,7 +478,110 @@ static void text_cost(const char *str, int size) {
   expect(m, l_decoded <= area + 16 * n * strips && (strips < 2 || l_decoded < old));
 }
 
+
+#ifdef DT_FIELD
+static int lite_field(void) {
+  printf("H field build\n");
+  dt_ui_start(); loop_once();
+  expect("starts on the menu", L.view == LV_MENU);
+  expect("seven entries", LM_MAIN_N == 7 && !strcmp(l_menu[LM_HFL], "HF Low") && !strcmp(l_menu[LM_HFH], "HF High"));
+  screen("f_menu");
+  printf("F1. One calibration, HF ALL\n");
+  L.sel = LM_CAL; push(); expect("calibrate list has one range", l_list_len() == 1); screen("f_cal_setup");
+  push(); expect("calibration at 1 kHz bandwidth", config._bandwidth == BANDWIDTH_1000);
+  attached = PART_OPEN; keyl("MEASURE"); attached = PART_SHORT; keyl("MEASURE"); attached = PART_LOAD; keyl("MEASURE");
+  expect("calibrated", L.view == LV_CAL_DONE && slot_used[0]);
+  attached = PART_ANTENNA;
+  res[0].fr = 3.62e6;  res[0].rr = 50; res[0].q = 9;
+  res[1].fr = 7.15e6;  res[1].rr = 55; res[1].q = 10;
+  res[2].fr = 14.32e6; res[2].rr = 70; res[2].q = 14;
+  res[3].fr = 21.20e6; res[3].rr = 85; res[3].q = 18;
+  n_res = 4;
+  printf("F2. HF Low, 1.8-15 MHz\n");
+  l_go(LV_MENU, LM_HFL); push(); loop_once(); loop_once();
+  expect("HF Low sweeps 1.8-15 MHz", L.view == LV_HF && frequency0 == 1800000 && frequency1 == 15000000);
+  expect("FAST: 4 kHz bandwidth", config._bandwidth == BANDWIDTH_4000);
+  float m0 = dt_swr_point(L.marker);
+  printf("   marker %.3f MHz SWR %.2f\n", getFrequency(L.marker) / 1e6, m0);
+  expect("marker starts on the deepest dip", m0 < 2.0f);
+  screen("f_hf_low");
+  int mk = L.marker; keyl("DIP"); expect("DIP: next dip", L.marker != mk && dt_swr_point(L.marker) < 3.0f);
+  printf("   next dip %.3f MHz\n", getFrequency(L.marker) / 1e6);
+  screen("f_hf_low_dip2");
+  live_check("f_hf_low");
+  printf("F3. HF High, 15-30 MHz\n");
+  long_push(); expect("back to the menu on HF Low", L.view == LV_MENU && L.sel == LM_HFL);
+  L.sel = LM_HFH; push(); loop_once(); loop_once();
+  expect("HF High sweeps 15-30 MHz", frequency0 == 15000000 && frequency1 == 30000000);
+  screen("f_hf_high");
+  printf("F4. CHECK opens the band, Antenna Check trimmed\n");
+  keyl("CHECK"); loop_once(); loop_once();
+  expect("Antenna Check on 15m", L.view == LV_CHECK && dt_band == 7);
+  expect("keys: SWEEP, BAND, MENU", sim_keys[0] && !strcmp(sim_keys[2], "SWEEP") && !strcmp(sim_keys[3], "BAND") && !sim_keys[1]);
+  screen("f_check_15m");
+  live_check("f_check");
+  l_open_band(3); l_go(LV_CHECK, 0); loop_once(); loop_once(); screen("f_check_40m");
+  l_open_band(9); l_go(LV_CHECK, 0); loop_once();
+  keyl("BAND"); expect("BAND after 10m goes round to 160m", dt_band == 0);
+  push(); expect("jog push: one band up", dt_band == 1);
+  l_open_band(3); l_go(LV_CHECK, 0); loop_once();
+  keyl("SWEEP"); loop_once(); expect("SWEEP on 40m opens HF Low", L.view == LV_HF && frequency1 == 15000000);
+  l_open_band(8); l_go(LV_CHECK, 0); loop_once();
+  keyl("SWEEP"); loop_once(); expect("SWEEP on 12m opens HF High", L.view == LV_HF && frequency0 == 15000000);
+  l_open_band(3); l_go(LV_CHECK, 0); loop_once(); loop_once();
+  { freq_t t0 = dt_target_freq ? dt_target_freq : get_sweep_frequency(ST_CENTER);
+    jog(1); expect("rocker: TARGET up 2 kHz", dt_target_freq == t0 + 2000 && L.view == LV_CHECK && dt_band == 3);
+    jog(-1); jog(-1); expect("rocker: TARGET down 2 kHz a click", dt_target_freq == t0 - 2000 && dt_band == 3);
+    { freq_t a = dt_target_freq; jog_hold(1, 2000); freq_t b = dt_target_freq;
+      printf("   held 2 s: TARGET moved %d kHz\n", (int)((b - a) / 1000));
+      expect("held: TARGET keeps moving in 2 kHz steps", b > a + 8000 && (b - a) % 2000 == 0);
+      jog_hold(1, 5000); printf("   held 5 s more: %d kHz\n", (int)((dt_target_freq - b) / 1000));
+      expect("held longer: faster", dt_target_freq - b > 3 * (b - a)); }
+    for (int i = 0; i < 400; i++) jog(-1);
+    expect("TARGET stays inside the sweep", dt_target_freq == frequency0);
+    loop_once(); screen("f_check_target_moved");
+    dt_select_band(3); loop_once(); }
+  tap(120, F_TGT_Y + 8); expect("tap ENTER TARGET: number pad", L.view == LV_KEYPAD); screen("f_keypad");
+  printf("F5. Cable Check, Instructions, Settings\n");
+  l_go(LV_MENU, LM_CABLE); push(); attached = PART_CABLE; keyl("MEASURE"); screen("f_cable");
+  attached = PART_ANTENNA;
+  l_go(LV_MENU, LM_MAN); push(); expect("Instructions list", L.view == LV_MANUAL && l_list_len() == L_MAN_N); screen("f_manual");
+  for (int i = 0; i < L_MAN_N; i++) {
+    l_go(LV_MANUAL, i); push(); expect("topic page", L.view == LV_HELP && L.sel == i);
+    char nm[24]; snprintf(nm, sizeof nm, "f_help_%d", i); screen(nm);
+    long_push(); expect("back to the topics", L.view == LV_MANUAL && L.sel == i);
+  }
+  printf("F6. Start report on About, and the panel check\n");
+  dt_boot_prev = DT_BOOT_DONE; dt_boot_rcc = RCC_CSR_PORRSTF; dt_boot_rec[1] = 0; dt_boot_rec[2] = 912;
+  l_go(LV_ABOUT, 0); screen("f_about_ok");
+  { static const uint16_t ok_ms[12] = {0, 0, 40, 60, 75, 180, 640, 860, 870, 880, 890, 912};
+    for (int i = 0; i < 12; i++) dt_boot_ms[i] = ok_ms[i]; }
+  l_go(LV_ABOUT, 0); screen("f_about_ok2");
+  { static const uint16_t slow_ms[12] = {0, 0, 40, 60, 11700, 11800, 12260, 12480, 12490, 12500, 12510, 12800};
+    for (int i = 0; i < 12; i++) dt_boot_ms[i] = slow_ms[i]; }
+  i2c_timeouts = 23; i2c_freed_at_start = 1; dt_boot_rec[2] = 12800;
+  l_go(LV_ABOUT, 0); screen("f_about_slow_i2c");
+  dt_boot_prev = 6; dt_boot_rcc = RCC_CSR_PINRSTF; dt_boot_rec[1] = 2; dt_boot_rec[2] = 25400;
+  l_go(LV_ABOUT, 0); screen("f_about_stopped");
+  l_go(LV_MENU, 0); loop_once();
+  { int r0 = sim_panel_restarts; sim_panel_asleep = 1;
+    sim_now += 2100; loop_once(); act();
+    expect("asleep panel started again and redrawn", sim_panel_restarts == r0 + 1 && L.panel_restarts == 1 && !sim_panel_asleep);
+    sim_now += 2100; loop_once(); act();
+    expect("awake panel left alone", sim_panel_restarts == r0 + 1); }
+  l_go(LV_MENU, LM_SET); push(); expect("Settings first row is Sweep FAST", !strcmp(l_set_label(0), "Sweep") && !strcmp(l_set_value(0), "FAST"));
+  screen("f_settings");
+  push(); expect("CLEAN", !strcmp(l_set_value(0), "CLEAN") && dt_sweep_clean);
+  l_hf_open_range(1800000, 15000000); loop_once(); expect("CLEAN sweeps at 1 kHz", config._bandwidth == BANDWIDTH_1000);
+  printf(fails ? "FAILED: %d failure(s)\n" : "ALL PASSED: %d failure(s)\n", fails);
+  return fails != 0;
+}
+#endif
 int main(int argc, char **argv) {
+#ifdef DT_FIELD
+  (void)argc; (void)argv;
+  return lite_field();
+#endif
   printf("DipStick Lite simulator\n");
   expect("text at the right screen edge returns without drawing",
          l_text(L_W, 0, 0, 1, C_TEXT, C_BG, "X") == 0);

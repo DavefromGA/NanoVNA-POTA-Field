@@ -396,7 +396,17 @@ float dt_swr_at_freq(freq_t f) {
 //------------------------------------------------------------------------------
 // Band selection
 //------------------------------------------------------------------------------
+#ifdef DT_FIELD
+uint8_t dt_sweep_clean;                           // set from Settings by dt_ui.c
+#endif
 void dt_enter(void) {
+#ifdef DT_FIELD
+  // Field build, Settings -> Sweep: FAST measures at 4 kHz bandwidth, about 3x faster than
+  // 1 kHz; an antenna returns a strong signal, so the extra noise is far below what SWR shows.
+  // CLEAN measures at 1 kHz, for near strong transmitters. Calibration is always at 1 kHz.
+  { uint16_t bw = dt_sweep_clean ? BANDWIDTH_1000 : BANDWIDTH_4000;
+    if (config._bandwidth != bw) set_bandwidth(bw); }
+#endif
   // One SWR trace on S11, other traces off
   set_trace_type(0, TRC_SWR, 0);
   for (int t = 1; t < TRACES_MAX; t++)

@@ -37,6 +37,11 @@ const dt_theme_t dt_themes[DT_THEME_COUNT] = {
     DT_RGB(207,211,216), DT_RGB(86,96,108),  DT_RGB(35,42,51),    DT_RGB(255,158,27),  DT_RGB(255,179,71),
     DT_RGB(0,0,0),       DT_RGB(77,163,255), DT_RGB(255,158,27),  DT_RGB(255,158,27),  DT_RGB(26,20,10),
     DT_RGB(44,92,140) },
+  { "CONSOLE",
+    DT_RGB(0,0,0),       DT_RGB(8,22,62),    DT_RGB(255,221,150), DT_RGB(255,196,40),  DT_RGB(66,133,244),
+    DT_RGB(66,133,244),  DT_RGB(40,80,150),  DT_RGB(24,38,78),    DT_RGB(255,186,0),   DT_RGB(255,200,60),
+    DT_RGB(0,0,0),       DT_RGB(66,133,244), DT_RGB(255,110,90),  DT_RGB(255,196,40),  DT_RGB(10,30,74),
+    DT_RGB(66,133,244) },
 };
 
 //------------------------------------------------------------------------------
@@ -82,11 +87,132 @@ char *dt_fmt_freq(char *p, uint32_t hz) {
 // Shared pieces
 //------------------------------------------------------------------------------
 static const dt_theme_t *T;
+#define CONSOLE (T == &dt_themes[DT_THEME_CONSOLE])
+
+// Console theme: a filled box whose left and/or right end is a half circle.
+// Built from one polygon (7 points per round end), so it needs no new primitive.
+static const int8_t dt_arc_c[7] = {  0, -50, -87, -100, -87, -50,   0 };   // cos*100, -90..+90 deg
+static const int8_t dt_arc_s[7] = { -100, -87, -50,  0,  50,  87, 100 };  // sin*100
+static void pill_ends(int x, int y, int w, int h, bool lround, bool rround, dt_color_t c) {
+  int16_t xy[2 * 16];
+  int n = 0, r = h / 2, cy = y + r;
+  if (r < 1 || w < 2) return;
+  if (2 * r > w) r = w / 2;
+  if (lround) for (int i = 0; i < 7; i++) {            // left end, top to bottom
+      xy[n++] = x + r + dt_arc_c[i] * r / 100; xy[n++] = cy + dt_arc_s[i] * (h / 2) / 100; }
+  else { xy[n++] = x; xy[n++] = y; xy[n++] = x; xy[n++] = y + h; }
+  if (rround) for (int i = 6; i >= 0; i--) {           // right end, bottom to top
+      xy[n++] = x + w - r - dt_arc_c[i] * r / 100; xy[n++] = cy + dt_arc_s[i] * (h / 2) / 100; }
+  else { xy[n++] = x + w; xy[n++] = y + h; xy[n++] = x + w; xy[n++] = y; }
+  dt_poly(xy, n / 2, c);
+}
+static void pill(int x, int y, int w, int h, dt_color_t c) { pill_ends(x, y, w, h, true, true, c); }
+// Key colors in the console theme, cycled across the key row
+#define CON_GOLD   DT_RGB(255,186,0)
+#ifndef DT_CALLSIGN
+#define DT_CALLSIGN ""                 // shown in the top bar of the console theme (make ... CALLSIGN=WK4DS)
+#endif
+#define CON_PALE   DT_RGB(255,226,140)
+#define CON_LAV    DT_RGB(66,133,244)    // blue (was lavender)
+#define CON_PEACH  DT_RGB(255,170,110)
+static const dt_color_t console_keys[4] = { CON_LAV, CON_PALE, CON_PEACH, CON_LAV };
+
+// Console frame: a thick bar across the top that turns down into a rail on the left
+// through a rounded elbow, broken into colored runs. Drawn after the screen so it sits on top.
+#define CON_RAIL 10                    // rail width
+#define CON_BAR  18                    // top bar thickness
+#define CON_ELB  38                    // elbow's horizontal length
+#define CON_KEY_X0 34                  // keys start right of the bottom elbow
+static const int8_t q_cos[7] = { 100, 97, 87, 71, 50, 26, 0 };   // quarter arc, 0..90 deg
+static const int8_t q_sin[7] = { 0, 26, 50, 71, 87, 97, 100 };
+static void console_elbow(dt_color_t c) {
+  int16_t xy[2 * 18];
+  int n = 0, R = 14, r = 8, cx = CON_RAIL + r, cy = CON_BAR + r;
+  xy[n++] = CON_ELB; xy[n++] = 0;
+  xy[n++] = CON_ELB; xy[n++] = CON_BAR;
+  for (int i = 0; i < 7; i++) { xy[n++] = cx - r * q_sin[i] / 100; xy[n++] = cy - r * q_cos[i] / 100; }   // inner fillet
+  xy[n++] = 0; xy[n++] = cy;
+  for (int i = 0; i < 7; i++) { xy[n++] = R - R * q_cos[i] / 100; xy[n++] = R - R * q_sin[i] / 100; }     // outer corner
+  dt_poly(xy, n / 2, c);
+}
+static void console_rail_cap(int y_end, dt_color_t c) {   // half disc closing the rail at y_end
+  int16_t xy[2 * 13];
+  int n = 0, rr = CON_RAIL / 2, cy = y_end - rr;
+  for (int i = 0; i < 7; i++)  { xy[n++] = rr - rr * q_cos[i] / 100; xy[n++] = cy + rr * q_sin[i] / 100; }
+  for (int i = 5; i >= 0; i--) { xy[n++] = rr + rr * q_cos[i] / 100; xy[n++] = cy + rr * q_sin[i] / 100; }
+  dt_poly(xy, n / 2, c);
+}
+static void console_elbow_bottom(dt_color_t c) {
+  int16_t xy[2 * 18];
+  int n = 0, R = 14, r = 8;
+  int by = DT_KEYS_Y + 4, bb = by + DT_KEYS_H - 7, e = CON_KEY_X0 - 3;
+  int cx = CON_RAIL + r, cy = by - r;
+  xy[n++] = 0; xy[n++] = cy;
+  for (int i = 0; i < 7; i++) { xy[n++] = cx - r * q_cos[i] / 100; xy[n++] = cy + r * q_sin[i] / 100; }   // inner fillet
+  xy[n++] = e; xy[n++] = by;
+  xy[n++] = e; xy[n++] = bb;
+  for (int i = 0; i < 7; i++) { xy[n++] = R - R * q_sin[i] / 100; xy[n++] = bb - R + R * q_cos[i] / 100; } // outer corner
+  dt_poly(xy, n / 2, c);
+}
+static void console_frame(bool keys) {
+  int top = CON_BAR + 8, bot = keys ? DT_KEYS_Y + 4 - 8 : DT_H - 4;
+  console_elbow(CON_GOLD);
+  // runs down the rail: gold, a short lavender block, pale, then gold to a rounded end
+  int y1 = top + (bot - top) * 30 / 100, y2 = y1 + 34, y3 = top + (bot - top) * 62 / 100;
+  dt_rect(0, top, CON_RAIL, y1 - top, CON_GOLD);
+  dt_rect(0, y1 + 3, CON_RAIL, y2 - y1 - 3, CON_LAV);
+  dt_rect(0, y2 + 3, CON_RAIL, y3 - y2 - 3, CON_PALE);
+  if (keys) {                                   // last run joins the bottom elbow, which carries the keys
+    dt_rect(0, y3 + 3, CON_RAIL, bot - y3 - 3, CON_GOLD);
+    console_elbow_bottom(CON_GOLD);
+  } else {
+    dt_rect(0, y3 + 3, CON_RAIL, bot - CON_RAIL / 2 - y3 - 3, CON_GOLD);
+    console_rail_cap(bot, CON_GOLD);
+  }
+}
+
+// Console status bar: title in gold on black, then a gold run, then colored cells with
+// black text, the last one rounded off on the right.
+static void console_cell(int x, int w, dt_color_t c, bool round_r, dt_color_t tc, const char *s) {
+  pill_ends(x, 0, w, CON_BAR, false, round_r, c);
+  dt_text(x + 6, 4, &dt_font_small, tc, DT_LEFT, s);
+}
+static void console_status(const dt_model_t *m) {
+  static char batt[8];
+  int x = CON_ELB + 5;
+  dt_text(x, 1, &dt_font_bodyb, CON_GOLD, DT_LEFT, m->title);   // bold, a size up from the other cells
+  x += dt_text_width(&dt_font_bodyb, m->title) + 6;
+  // right-hand cells, laid out from the right edge
+  int r = DT_W;
+  const char *cells[4]; dt_color_t cc[4], tc[4]; int nc = 0;
+  if (m->battery >= 0) { char *e = dt_fmt_uint(batt, m->battery); e[0] = '%'; e[1] = 0;
+                         // green over 50 %, orange 25 to 50 %, red under 25 %
+                         cells[nc] = batt; cc[nc] = m->battery > 50 ? DT_RGB(60,200,90) : m->battery >= 25 ? DT_RGB(255,150,0) : DT_RGB(235,50,40);
+                         tc[nc++] = T->on_accent; }
+  if (m->z75)          { cells[nc] = "75 " OHM; cc[nc] = CON_LAV; tc[nc++] = T->on_accent; }
+  if (m->cal >= 0)     { cells[nc] = m->cal == 2 ? "STARTER" : m->cal ? "CAL OK" : "NO CAL";
+                         cc[nc] = m->cal == 1 ? CON_PALE : T->warn; tc[nc++] = T->on_accent; }
+  if (m->band)         { cells[nc] = m->band; cc[nc] = CON_LAV; tc[nc++] = T->on_accent; }
+  for (int i = 0; i < nc; i++) {
+    int w = dt_text_width(&dt_font_small, cells[i]) + 12 + (i == 0 ? 6 : 0);
+    r -= w;
+    console_cell(r, w, cc[i], i == 0, tc[i], i == 0 ? dt_strdup(cells[i]) : cells[i]);
+    r -= 3;
+  }
+  if (r - x > 10) {                                          // the long gold run between title and cells
+    dt_rect(x, 0, r - x, CON_BAR, CON_GOLD);
+    if (r - x > dt_text_width(&dt_font_bodyb, DT_CALLSIGN) + 8)
+      dt_text(x + (r - x) / 2, 1, &dt_font_bodyb, DT_RGB(0,0,0), DT_CENTER, DT_CALLSIGN);
+  }
+}
+
 // Curve points for dt_polyline (it copies them), kept off the small UI thread stack
 static int16_t dt_pts[2 * (DT_CHART_MAX + 1)];
 
+static void console_status(const dt_model_t *m);
 static void status_bar(const dt_model_t *m) {
   char buf[8];
+  if (CONSOLE) { console_status(m); return; }
   int x = 0, h = DT_STATUS_H;
   dt_rect(0, 0, 26, h - 1, T->accent);
   dt_text(13, 4, &dt_font_bodyb, T->on_accent, DT_CENTER, "DT");
@@ -156,8 +282,9 @@ static void key_geometry(const dt_model_t *m, int pos, int *x, int *w) {
   int n = key_count(m);
   int wide = (m->key_wide_last && n > 1) ? n - 2 : -1;   // the main action takes double width
   int units = n + (wide >= 0 ? 1 : 0);
-  int u = DT_W / (units ? units : 1);
-  *x = (pos + (wide >= 0 && pos > wide ? 1 : 0)) * u;
+  int x0 = CONSOLE ? CON_KEY_X0 : 0, span = DT_W - x0;
+  int u = span / (units ? units : 1);
+  *x = x0 + (pos + (wide >= 0 && pos > wide ? 1 : 0)) * u;
   *w = (pos == n - 1) ? DT_W - *x : (pos == wide ? 2 * u : u);
 }
 #else
@@ -210,10 +337,25 @@ int dt_key_at(const dt_model_t *m, int x) {
   return -1;
 }
 
+// True if every character of s has a glyph in f (the fonts are subsets) and s fits in w
+static bool font_fits(const dt_font_t *f, const char *s, int w) {
+  for (const unsigned char *c = (const unsigned char *)s; *c; c++)
+    if (*c < f->first || *c > f->last || !f->g[*c - f->first].adv) return false;
+  return dt_text_width(f, s) <= w;
+}
 static void soft_keys(const dt_model_t *m) {
   int n = key_count(m);
   if (!n) return;
-  dt_hline(0, DT_KEYS_Y, DT_W, 1, T->accent);
+  // Console: big bold labels, but only if every label of the row fits, so a row never mixes sizes
+  bool big = CONSOLE;
+  for (int pos = 0; big && pos < n; pos++) {
+    int x, w, k = key_index(n, pos);
+    key_geometry(m, pos, &x, &w);
+    const char *s = m->keys[k];
+    if (s[0] == DT_KEY_DOWN[0] || s[0] == DT_KEY_UP[0]) continue;
+    if (!font_fits(&dt_font_big, s, w - 3 - 4)) big = false;
+  }
+  if (!CONSOLE) dt_hline(0, DT_KEYS_Y, DT_W, 1, T->accent);
   for (int pos = 0; pos < n; pos++) {
     int x, w, k = key_index(n, pos);
     key_geometry(m, pos, &x, &w);
@@ -221,11 +363,20 @@ static void soft_keys(const dt_model_t *m) {
     // Every key is drawn as a button (filled, outlined, a gap between keys) so it
     // reads as one in every theme; the main action is filled with the accent color
     int bx = x + 2, bw = w - 4, by = DT_KEYS_Y + 4, bh = DT_KEYS_H - 7;
-    if (main) dt_rect(bx, by, bw, bh, T->accent);
-    else { dt_rect(bx, by, bw, bh, T->panel); dt_frame(bx, by, bw, bh, 1, T->border); }
-    dt_color_t c = main ? T->on_accent : T->accent_text;
+    dt_color_t c;
+    if (CONSOLE) {                                     // keys are runs of the bottom bar, 3 px apart
+      bx = x; bw = w - 3;
+      pill_ends(bx, by, bw, bh, false, pos == n - 1, main ? T->accent : console_keys[pos & 3]);
+      c = T->on_accent;
+    } else {
+      if (main) dt_rect(bx, by, bw, bh, T->accent);
+      else { dt_rect(bx, by, bw, bh, T->panel); dt_frame(bx, by, bw, bh, 1, T->border); }
+      c = main ? T->on_accent : T->accent_text;
+    }
     if (m->keys[k][0] == DT_KEY_DOWN[0])    tri_down(x + w / 2, DT_KEYS_Y + DT_KEYS_H / 2, 9, c);
     else if (m->keys[k][0] == DT_KEY_UP[0]) tri_up(x + w / 2, DT_KEYS_Y + DT_KEYS_H / 2, 9, c);
+    else if (big)                                      // console: labels nearly fill the key
+      dt_text(x + (w - 3) / 2, by + (bh - dt_font_big.height) / 2 + 1, &dt_font_big, c, DT_CENTER, m->keys[k]);
     else dt_text(x + w / 2, DT_KEYS_Y + 11 + (DT_KEYS_H - 36) / 2, &dt_font_bodyb, c, DT_CENTER, m->keys[k]);
   }
 }
@@ -250,7 +401,8 @@ static void row(int y, int h, const char *label, const char *value, dt_color_t v
 // Highlighted row background with the accent bar on the left
 static void highlight(int y, int h, dt_color_t bar) {
   dt_rect(0, y, DT_W, h - 1, T->panel);
-  dt_rect(0, y, 6, h - 1, bar);
+  if (CONSOLE) pill_ends(DT_W - 10, y + 3, 14, h - 7, true, false, bar);
+  else dt_rect(0, y, 6, h - 1, bar);
 }
 
 // Word-wrapped text, returns the height used
@@ -342,7 +494,7 @@ int dt_stars(float swr) {                               // by the SWR as shown, 
 static void rating(int x_right, int y, int s, int n) {
   int pitch = s + s / 2 - 1;                           // 14 px squares step 20, 9 px ones step 12
   int x = x_right - 4 * pitch - s;
-  dt_color_t on = T == &dt_themes[2] ? DT_RGB(230, 165, 0) : DT_RGB(255, 208, 0);
+  dt_color_t on = T == &dt_themes[2] ? DT_RGB(230, 165, 0) : CONSOLE ? CON_GOLD : DT_RGB(255, 208, 0);
   dt_color_t off = T->rule == T->border ? T->muted : T->border;
   for (int i = 0; i < 5; i++) dt_rect(x + i * pitch, y, s, s, i < n ? on : off);
 }
@@ -1066,6 +1218,18 @@ static int chart_x(const dt_model_t *m, int i) {
 // Frame, band shading, band edges and frequency labels shared by SWR and R/X
 static void chart_frame(const dt_model_t *m) {
   int x0 = DT_CHART_PX, y0 = DT_CHART_PY, w = DT_CHART_PW, h = DT_CHART_PH;
+  for (int i = 0; i < m->n_sh && m->sh_get; i++) {   // HF Sweep: every band, names on two rows so they don't touch
+    uint32_t lo, hi; const char *name;
+    m->sh_get(i, &lo, &hi, &name);
+    int bx0 = graph_x(m, lo) - G_X + x0, bx1 = graph_x(m, hi) - G_X + x0;
+    if (bx1 - bx0 < 3) { bx0 -= 1; bx1 = bx0 + 3; }   // the narrow bands stay visible
+    dt_rect(bx0, y0, bx1 - bx0, h, T->band_fill);
+    // names along the bottom, without the "m", on two rows so close bands don't touch
+    char nm[6]; int j = 0;
+    for (const char *q = name; *q && *q != 'm' && j < 5; q++) nm[j++] = *q;
+    nm[j] = 0;
+    dt_text((bx0 + bx1) / 2, y0 + h - 30 + (i & 1) * 14, &dt_font_small, T->accent_text, DT_CENTER, dt_strdup(nm));
+  }
   if (m->band_hi > m->band_lo) {
     int bx0 = graph_x(m, m->band_lo) - G_X + x0, bx1 = graph_x(m, m->band_hi) - G_X + x0;
     dt_rect(bx0, y0, bx1 - bx0, h, T->band_fill);
@@ -1080,8 +1244,16 @@ static void chart_frame(const dt_model_t *m) {
   dt_fmt_fixed(b, m->f1 / 1e6f, 3); dt_text(x0 + w, y0 + h + 4, &dt_font_small, T->muted, DT_RIGHT, dt_strdup(b));
 }
 
+static int swr_chart_y(float v, float top);
 static void chart_marker(const dt_model_t *m) {
   if (m->chart_n < 2) return;
+  if (m->hf) {                                        // HF Sweep: its own color, and a dot on the curve
+    int x = chart_x(m, m->mk), y = swr_chart_y(m->ca[m->mk], 5);
+    dt_color_t c = CONSOLE ? CON_LAV : T->good;
+    dt_vline(x, DT_CHART_PY, DT_CHART_PH, 1, c);
+    dt_rect(x - 3, y - 3, 7, 7, c);
+    return;
+  }
   dt_vline(chart_x(m, m->mk), DT_CHART_PY, DT_CHART_PH, 1, T->strong);
 }
 
@@ -1102,6 +1274,7 @@ static void build_swr_chart(const dt_model_t *m) {
   float top = 2;                                      // scale 1..top
   for (int i = 0; i < m->chart_n; i++) if (m->ca[i] > top) top = m->ca[i];
   top = top <= 2 ? 2 : top <= 3 ? 3 : top <= 5 ? 5 : 10;
+  if (m->hf) top = 5;                                 // HF Sweep: 1 to 5, so the dips have room
   int y0 = DT_CHART_PY;
   #define SY(v) swr_chart_y(v, top)
   for (int g = 2; g < top; g += top > 5 ? 2 : 1) {
@@ -1211,6 +1384,10 @@ static void build_chart(const dt_model_t *m) {
     if (!m->cal) dt_text(DT_W - 14, y + zy, &dt_font_body, T->warn, DT_RIGHT, "NO CAL");
     else
 #endif
+    if (m->hf) {                                       // which way to trim at the marker
+      const char *hint = m->x > 3 ? "+j INDUCTIVE" : m->x < -3 ? MINUS "j CAPACITIVE" : "RESONANT";
+      dt_text(DT_W - 14, y + zy, &dt_font_body, m->x > 3 || m->x < -3 ? T->accent_text : T->good, DT_RIGHT, hint);
+    } else
     if (m->swr > 1.0005f && m->swr < 99) {             // return loss from SWR
       float g = (m->swr - 1) / (m->swr + 1);
       p = cat(b2, "RL "); p = dt_fmt_fixed(p, -20.0f * log10f(g), 1); cat(p, " dB");
@@ -1219,8 +1396,10 @@ static void build_chart(const dt_model_t *m) {
   } else
     dt_text(18, y + 30, &dt_font_body, T->para, DT_LEFT, "Sweeping...");
   switch (m->chart) {
+#ifndef DT_FIELD                                     // field build: SWR chart only
     case DT_CHART_SMITH: build_smith(m); break;
     case DT_CHART_RX:    build_rx_chart(m); break;
+#endif
     default:             build_swr_chart(m); break;
   }
 #if !DT_SMALL          // 2.8": the axis labels sit on this line (NO CAL is in the marker card)
@@ -1622,7 +1801,11 @@ static void build_coaxt(const dt_model_t *m) {
 
 //------------------------------------------------------------------------------
 void dt_screen_build(const dt_model_t *m) {
-  T = &dt_themes[m->theme < DT_THEME_COUNT ? m->theme : 0];
+#ifdef DT_SIM_FORCE_THEME
+  T = &dt_themes[DT_SIM_FORCE_THEME];                // simulator only: preview one theme on every screen
+#else
+  T = DT_THEME_AT(m->theme < DT_THEME_COUNT ? m->theme : 0);
+#endif
   dt_gfx_begin(T->bg);
   switch (m->screen) {
     case DT_SCR_MENU:     status_bar(m); build_list(m, DT_MENU_ROW_H); build_owner(m); soft_keys(m); break;
@@ -1631,11 +1814,19 @@ void dt_screen_build(const dt_model_t *m) {
     case DT_SCR_CAL_STEP: build_cal_step(m); break;
     case DT_SCR_CAL_DONE: build_cal_done(m); break;
     case DT_SCR_ABOUT:    build_about(m); break;
+#ifndef DT_FIELD
     case DT_SCR_TUNE:     status_bar(m); build_tune(m); soft_keys(m); break;
+#endif
     case DT_SCR_KEYPAD:   status_bar(m); build_keypad(m); soft_keys(m); break;
     case DT_SCR_CHART:    status_bar(m); build_chart(m); break;
     case DT_SCR_CABLE:    status_bar(m); build_cable(m); break;
     case DT_SCR_HELP:     status_bar(m); build_help(m); break;
+#ifndef DT_FIELD
     case DT_SCR_COAXT:    status_bar(m); build_coaxt(m); break;
+#endif
+  }
+  if (CONSOLE) switch (m->screen) {               // the frame goes on top, on every screen with the bar
+    case DT_SCR_CAL_STEP: case DT_SCR_CAL_DONE: case DT_SCR_ABOUT: break;
+    default: console_frame(m->keys[0] != NULL); break;
   }
 }
